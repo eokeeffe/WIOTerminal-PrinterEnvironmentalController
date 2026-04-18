@@ -1,10 +1,17 @@
-#include "SPI.h"
-#include "TFT_eSPI.h"
+#include <Arduino.h>
+#include <TFT_eSPI.h> // Library for Wio Terminal Screen
+#include <Wire.h>
+#include <PMS.h>
 #include "Free_Fonts.h" // Include the header file attached to this sketch
-
 #include "millisDelay.h"
 
-#include "bsec.h"
+// Particulate Matter Sensor
+PMS pms(Serial1);
+PMS::DATA data;
+
+// Helper functions declarations
+void checkIaqSensorStatus(void);
+void errLeds(void);
 
 // icon header files
 #include "heater_icon.h"
@@ -18,8 +25,11 @@
 // Use hardware SPI
 TFT_eSPI tft = TFT_eSPI();
 
+String output;
+
 unsigned long update_time = 3000;
 millisDelay sensor_updater; // the delay object
+
 bool buttonA = false, 
      buttonB = false, 
      buttonC = false;
@@ -29,74 +39,118 @@ char keyA_location = 0;
 char keyB_location = 80;
 char keyC_location = 160;
 
+// Pin Mappings for relays
+char relay_fan = BCM17;
+char relay_heater = BCM27;
+char relay_light = BCM22;
 
-// Print the header for a display screen
-void header(const char *string, uint16_t color)
-{
-  tft.fillScreen(color);
-  tft.setTextSize(1);
-  tft.setTextColor(TFT_MAGENTA, TFT_BLUE);
-  tft.fillRect(0, 0, 320, 30, TFT_BLUE);
-  tft.setTextDatum(TC_DATUM);
-  tft.drawString(string, 160, 2, 4); // Font 4 for fast drawing with background
-}
+bool updated = false;
+String temperature="00.00";
+String humidity="00.00";
+String voc="00.00";
 
-// Draw a + mark centred on x,y
-void drawDatumMarker(int x, int y)
-{
-  tft.drawLine(x - 5, y, x + 5, y, TFT_GREEN);
-  tft.drawLine(x, y - 5, x, y + 5, TFT_GREEN);
-}
+char pm1[3],pm25[3],pm10[3];
+
 
 void buttonC_handler() {
+  /**C button handler, handles the manual turning on of the air filtration system.
+   * 
+   */
   buttonC = not(buttonC);
   //tft.fillRect(160, 0, 95, 30, TFT_BLACK);
 
   if(buttonC){
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyA_location, upper_button_row, filter_on_bits, filter_on_width, filter_on_height, TFT_GREEN);
+    digitalWrite(relay_fan, LOW);
   }else{
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyA_location, upper_button_row, filter_on_bits, filter_on_width, filter_on_height, TFT_WHITE);
+    digitalWrite(relay_fan, HIGH);
   }
 }
 
 void buttonB_handler() {
+  /**
+   * B Button handler, mapped to the light relay. 
+   */
   buttonB = not(buttonB);
   //tft.fillRect(160, 0, 95, 30, TFT_BLACK);
 
   if(buttonB){
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyB_location, upper_button_row, light_icon_bits, light_icon_width, light_icon_height, TFT_YELLOW);
+    digitalWrite(relay_light, LOW);
   }else{
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyB_location, upper_button_row, light_icon_bits, light_icon_width, light_icon_height, TFT_WHITE);
+    digitalWrite(relay_light, HIGH);
   }
 }
 
 void buttonA_handler() {
+  /**
+   * A Button handler, mapped t the relay heater. Not connected right now, but will be used to turn on a heater in the future. 
+   */
   buttonA = not(buttonA);
   //tft.fillRect(160, 0, 95, 30, TFT_BLACK);
 
   if(buttonA){
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyC_location, upper_button_row, heater_icon_bits, heater_icon_width, heater_icon_height, TFT_RED);
+    digitalWrite(relay_heater, LOW);
   }else{
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyC_location, upper_button_row, heater_icon_bits, heater_icon_width, heater_icon_height, TFT_WHITE);
+    digitalWrite(relay_heater, HIGH);
   }
 }
 
+void read_pms(){
+  /**
+   * Read the plantower 5003 particulate matter sensor and update the screen with the latest values.
+   * The sensor is connected to the Serial1 port of the Wio Terminal, pin 8 and 10
+   * 
+   * System is 5V tolerant. Use 5V and GND on Wio
+   */
+  if (pms.read(data)) {
+    snprintf(pm1 , sizeof(pm1), "%02d", data.PM_AE_UG_1_0);
+    snprintf(pm25 , sizeof(pm25), "%02d", data.PM_AE_UG_2_5);
+    snprintf(pm10 , sizeof(pm10), "%02d", data.PM_AE_UG_10_0);
+
+    Serial.print("PM 1.0: ");Serial.println(pm1);
+    Serial.print("PM 2.5: ");Serial.println(pm25);
+    Serial.print("PM 10.0: ");Serial.println(pm10);
+    updated=true;
+  }
+}
+
+void read_voc(){
+
+}
+
+
 void setup(void) {
 
+    // Setup the tft screen
     tft.begin();
     tft.setRotation(3);
+    // create a serial port out, default is 9600 baud, for debugging purposes
+    Serial.begin(9600); // For debug
+    Serial.println("Starting setup...");
 
+    // setup the I/O for the relays and buttons, and the interrupts for the buttons
     // setup the key button pins and interrupts for the button press
     pinMode(WIO_KEY_A, INPUT_PULLUP);
     pinMode(WIO_KEY_B, INPUT_PULLUP);
     pinMode(WIO_KEY_C, INPUT_PULLUP);
 
+    // set the pin modes for the relays, using the 5V tolerant pins on the Wio Terminal, and set them to LOW (off) by default
+    pinMode(relay_fan, OUTPUT);
+    pinMode(relay_light, OUTPUT);
+    pinMode(relay_heater, OUTPUT);
+
+    // attach the interrupts for the top wio buttons
     attachInterrupt(digitalPinToInterrupt(WIO_KEY_A), buttonA_handler, FALLING);
     attachInterrupt(digitalPinToInterrupt(WIO_KEY_B), buttonB_handler, FALLING);
     attachInterrupt(digitalPinToInterrupt(WIO_KEY_C), buttonC_handler, FALLING);
@@ -119,21 +173,54 @@ void setup(void) {
 
     // setup the icons for the sensor readings
     tft.drawXBitmap(0, 100, icon_therm_bits, icon_therm_width, icon_therm_height, TFT_RED);
-    tft.drawXBitmap(120, 100, icon_hum_bits, icon_hum_width, icon_hum_height, TFT_BLUE);
+    tft.drawXBitmap(160, 100, icon_hum_bits, icon_hum_width, icon_hum_height, TFT_BLUE);
     tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_GREEN);
-    tft.drawXBitmap(120, 180, danger_icon_bits, danger_icon_width, danger_icon_height, TFT_RED, TFT_GREEN);
+    tft.drawXBitmap(160, 180, danger_icon_bits, danger_icon_width, danger_icon_height, TFT_RED, TFT_GREEN);
 
+    snprintf(pm1 , sizeof(pm1), "%02d", 0);
+    snprintf(pm25 , sizeof(pm25), "%02d", 0);
+    snprintf(pm10 , sizeof(pm10), "%02d", 0);
+
+    // fill in the initial values for the sensor readings, these will be updated in the loop
+    tft.drawString(temperature.c_str(), 60, 110, 4);
+    tft.drawString(humidity.c_str(), 220, 110, 4);
+    tft.drawString(voc.c_str(), 60, 190, 4);
+    tft.drawString(pm1, 220, 180, 2);
+    tft.drawString(pm25, 220, 200, 2);
+    tft.drawString(pm10, 220, 220, 2);
+
+    // start the serial for the PMS 5003 sensor
+    Serial1.begin(9600); 
+
+    // start the update watchdog timer
     sensor_updater.start(update_time);
+    Serial.println("Setup Complete.");
 }
 
 void loop() {
 
     if (sensor_updater.justFinished()) {
-        sensor_updater.repeat(); // repeat
+      // read the particulare matter sensor and update the screen
+      read_pms();
+      // read the voc sensor and update the screen
+      //read_voc();
+      sensor_updater.repeat(); // repeat
+    }
+
+    if(updated){
+
+      tft.drawString(temperature.c_str(), 60, 110, 4);
+      tft.drawString(humidity.c_str(), 220, 110, 4);
+      tft.drawString(voc.c_str(), 60, 190, 4);
+      tft.drawString(pm1, 220, 180, 2);
+      tft.drawString(pm25, 220, 200, 2);
+      tft.drawString(pm10, 220, 220, 2);
+
+      updated = false;
     }
 
     //while(1);
-    delay(100);
+    delay(1000);
 }
 
 
