@@ -2,16 +2,31 @@
 #include <TFT_eSPI.h> // Library for Wio Terminal Screen
 #include <Wire.h>
 #include <PMS.h>
+#include <Adafruit_SGP30.h>
+#include <FlashStorage_SAMD.h>
 #include "Free_Fonts.h" // Include the header file attached to this sketch
 #include "millisDelay.h"
+
+#define BASELINE_SAVE_INTERVAL_MS (10UL * 60UL * 1000UL) // 10 minutes
+#define FLASH_MAGIC 0x53475030UL // 'SGP0'
+
+// ----- Flash storage structure -----
+struct FlashData {
+  uint32_t magic;
+  uint16_t baseline_eCO2;
+  uint16_t baseline_TVOC;
+  uint8_t manualRH;
+  uint8_t flags; // bit0: humidityModeManual
+};
+FlashStorage(flashdata, FlashData);
+// -----------------------------------
 
 // Particulate Matter Sensor
 PMS pms(Serial1);
 PMS::DATA data;
 
-// Helper functions declarations
-void checkIaqSensorStatus(void);
-void errLeds(void);
+// VOC sensor
+Adafruit_SGP30 sgp;
 
 // icon header files
 #include "heater_icon.h"
@@ -51,6 +66,21 @@ String voc="00.00";
 
 char pm1[3],pm25[3],pm10[3];
 
+// VOC base estimation
+uint16_t TVOC_base=0, eCO2_base=0;
+uint8_t baseline_counter=0;
+uint8_t baseline_set = 12;
+
+uint32_t getAbsoluteHumidity(float temperature, float humidity) {
+  /* return absolute humidity [mg/m^3] with approximation formula
+  * @param temperature [°C]
+  * @param humidity [%RH]
+  */
+    // approximation formula from Sensirion SGP30 Driver Integration chapter 3.15
+    const float absoluteHumidity = 216.7f * ((humidity / 100.0f) * 6.112f * exp((17.62f * temperature) / (243.12f + temperature)) / (273.15f + temperature)); // [g/m^3]
+    const uint32_t absoluteHumidityScaled = static_cast<uint32_t>(1000.0f * absoluteHumidity); // [mg/m^3]
+    return absoluteHumidityScaled;
+}
 
 void buttonC_handler() {
   /**C button handler, handles the manual turning on of the air filtration system.
@@ -126,12 +156,42 @@ void read_pms(){
 }
 
 void read_voc(){
+  if (!sgp.IAQmeasure()) {
+    Serial.println("Measurement failed");
+    //return;
+  }
+  Serial.print("TVOC "); Serial.print(sgp.TVOC); Serial.print(" ppb\t");
+  Serial.print("eCO2 "); Serial.print(sgp.eCO2); Serial.println(" ppm");
 
+  if (!sgp.IAQmeasureRaw()) {
+    Serial.println("Raw Measurement failed");
+    //return;
+  }
+  Serial.print("Raw H2 "); Serial.print(sgp.rawH2); Serial.print(" \t");
+  Serial.print("Raw Ethanol "); Serial.print(sgp.rawEthanol); Serial.println("");
 }
 
+void create_baseline(){
+  uint16_t TVOC_temp=0, eCO2_temp=0;
+  
+  if (! sgp.getIAQBaseline(&eCO2_temp, &TVOC_temp)) {
+    Serial.println("Failed to get baseline readings");
+    return;
+  }
+  Serial.print("****Baseline values: eCO2: 0x"); Serial.print(eCO2_temp, HEX);
+  Serial.print(" & TVOC: 0x"); Serial.println(TVOC_temp, HEX);
+
+  // cumulative average of the TVOC and eC02
+  TVOC_base = (TVOC_temp+(baseline_counter*TVOC_base)) / (baseline_counter+1);
+  eCO2_base = (eCO2_temp+(baseline_counter*eCO2_base)) / (baseline_counter+1);
+
+  baseline_counter++;
+  return;
+}
 
 void setup(void) {
-
+    // Start the VOC sensor on I2C port 1
+    Wire.begin();
     // Setup the tft screen
     tft.begin();
     tft.setRotation(3);
@@ -149,6 +209,10 @@ void setup(void) {
     pinMode(relay_fan, OUTPUT);
     pinMode(relay_light, OUTPUT);
     pinMode(relay_heater, OUTPUT);
+
+    digitalWrite(relay_fan, HIGH);
+    digitalWrite(relay_light, HIGH);
+    digitalWrite(relay_heater, HIGH);
 
     // attach the interrupts for the top wio buttons
     attachInterrupt(digitalPinToInterrupt(WIO_KEY_A), buttonA_handler, FALLING);
@@ -191,6 +255,36 @@ void setup(void) {
 
     // start the serial for the PMS 5003 sensor
     Serial1.begin(9600); 
+    Serial.println("PMS5003 Serial Started");
+
+    uint8_t voc_test = 0;
+    bool found_voc = false;
+    // setup the VOC sensor
+    while(voc_test<5){
+      if (! sgp.begin(&Wire, true)){
+        Serial.println("Sensor not found :(");
+      }else{
+        found_voc=true;
+        Serial.println("Sensor found :)");
+        break;
+      }
+      voc_test++;
+      delay(5000);
+    }
+
+    bool print_once=true;
+    while(!found_voc){
+      if(print_once){
+        Serial.println("No VOC sensor found");
+        Serial.println("Stopping system now");
+        print_once=false;
+      }
+    }
+    
+    Serial.print("Found SGP30 serial #");
+    Serial.print(sgp.serialnumber[0], HEX);
+    Serial.print(sgp.serialnumber[1], HEX);
+    Serial.println(sgp.serialnumber[2], HEX);
 
     // start the update watchdog timer
     sensor_updater.start(update_time);
@@ -203,7 +297,12 @@ void loop() {
       // read the particulare matter sensor and update the screen
       read_pms();
       // read the voc sensor and update the screen
-      //read_voc();
+      if(baseline_counter >= baseline_set){
+        read_voc();
+      }else{
+        create_baseline();
+      }
+      
       sensor_updater.repeat(); // repeat
     }
 
