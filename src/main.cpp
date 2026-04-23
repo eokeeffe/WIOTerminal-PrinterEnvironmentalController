@@ -3,6 +3,7 @@
 #include <Wire.h>
 #include <PMS.h>
 #include <Adafruit_SGP30.h>
+#include <Bme280.h>
 #include <FlashStorage_SAMD.h>
 #include "Free_Fonts.h" // Include the header file attached to this sketch
 #include "millisDelay.h"
@@ -27,6 +28,8 @@ PMS::DATA data;
 
 // VOC sensor
 Adafruit_SGP30 sgp;
+// temperatue and humidity sensor
+Bme280TwoWire bme;
 
 // icon header files
 #include "heater_icon.h"
@@ -56,17 +59,21 @@ char keyC_location = 160;
 
 // Pin Mappings for relays
 char relay_fan = BCM17;
-char relay_heater = BCM27;
-char relay_light = BCM22;
+char relay_heater = BCM22;
+char relay_light = BCM27;
 
 bool updated = false;
 String temperature="00.00";
+float temperature_float=0.00;
 String humidity="00.00";
-String voc="00.00";
+float humidity_float=0.00;
+
 
 char pm1[3],pm25[3],pm10[3];
 
 // VOC base estimation
+String voc="00.00";
+uint16_t TVOC=0;
 uint16_t TVOC_base=0, eCO2_base=0;
 uint8_t baseline_counter=0;
 uint8_t baseline_set = 12;
@@ -151,7 +158,6 @@ void read_pms(){
     Serial.print("PM 1.0: ");Serial.println(pm1);
     Serial.print("PM 2.5: ");Serial.println(pm25);
     Serial.print("PM 10.0: ");Serial.println(pm10);
-    updated=true;
   }
 }
 
@@ -163,12 +169,33 @@ void read_voc(){
   Serial.print("TVOC "); Serial.print(sgp.TVOC); Serial.print(" ppb\t");
   Serial.print("eCO2 "); Serial.print(sgp.eCO2); Serial.println(" ppm");
 
+  TVOC = sgp.TVOC;
+
+  voc = String(TVOC);
+
   if (!sgp.IAQmeasureRaw()) {
     Serial.println("Raw Measurement failed");
     //return;
   }
   Serial.print("Raw H2 "); Serial.print(sgp.rawH2); Serial.print(" \t");
   Serial.print("Raw Ethanol "); Serial.print(sgp.rawEthanol); Serial.println("");
+}
+
+void setup_sgp30_bme280(){
+  temperature = String(bme.getTemperature());
+  humidity = String(bme.getHumidity());
+  uint32_t absoluteHumidity = getAbsoluteHumidity(bme.getTemperature(), bme.getHumidity());
+  sgp.setHumidity(absoluteHumidity);
+}
+
+void read_bme280(){
+  temperature_float = bme.getTemperature();
+  humidity_float = bme.getHumidity();
+  temperature = String(temperature_float, 2);
+  humidity = String(humidity_float, 2);
+
+  Serial.print(temperature_float);Serial.print("°C | ");Serial.print(humidity_float);Serial.println("%");
+  Serial.print(temperature);Serial.print("°C | ");Serial.print(humidity);Serial.println("%");
 }
 
 void create_baseline(){
@@ -189,9 +216,82 @@ void create_baseline(){
   return;
 }
 
+void check_i2c_addresses(TwoWire *theWire){
+  byte error, address;
+  int nDevices;
+
+  Serial.println("Scanning...");
+
+  nDevices = 0;
+  for(address = 1; address < 127; address++ )
+  {
+    // The i2c_scanner uses the return value of
+    // the Write.endTransmisstion to see if
+    // a device did acknowledge to the address.
+    theWire->beginTransmission(address);
+    error = theWire->endTransmission();
+
+    if (error == 0)
+    {
+      Serial.print("I2C device found at address 0x");
+      if (address<16){Serial.print("0");}
+      Serial.print(address,HEX);
+      Serial.println("  !");
+
+      nDevices++;
+    }
+    else if (error==4)
+    {
+      Serial.print("Unknown error at address 0x");
+      if (address<16) {Serial.print("0");}
+      Serial.println(address,HEX);
+    }
+  }
+  if (nDevices == 0){
+    Serial.println("No I2C devices found\n");
+  }
+  else{
+    Serial.println("done\n");
+  }
+}
+
+void setup_sgp30(){
+    Serial.println("Starting VOC sensor setup...");
+
+    uint8_t voc_test = 0;
+    bool found_voc = false;
+    // setup the VOC sensor
+    while(voc_test<5){
+      if (! sgp.begin(&Wire1, true)){
+        Serial.println("sgp Sensor not found :(");
+      }else{
+        found_voc=true;
+        Serial.println("sgp Sensor found :)");
+        break;
+      }
+      voc_test++;
+      delay(5000);
+    }
+
+    bool print_once=true;
+    while(!found_voc){
+      if(print_once){
+        Serial.println("No VOC sensor found");
+        Serial.println("Stopping system now");
+        print_once=false;
+      }
+    }
+
+    Serial.print("Found SGP30 serial #");
+    Serial.print(sgp.serialnumber[0], HEX);
+    Serial.print(sgp.serialnumber[1], HEX);
+    Serial.println(sgp.serialnumber[2], HEX);
+}
+
 void setup(void) {
-    // Start the VOC sensor on I2C port 1
-    Wire.begin();
+    // Start the I2C port 1
+    Wire1.begin();//PIN_WIRE_SDA, PIN_WIRE_SCL);
+
     // Setup the tft screen
     tft.begin();
     tft.setRotation(3);
@@ -253,39 +353,21 @@ void setup(void) {
     tft.drawString(pm25, 220, 200, 2);
     tft.drawString(pm10, 220, 220, 2);
 
+    // start the communication with the BME280
+    bme.begin(Bme280TwoWireAddress::Primary, &Wire1);
+    bme.setSettings(Bme280Settings::indoor());
+
     // start the serial for the PMS 5003 sensor
     Serial1.begin(9600); 
     Serial.println("PMS5003 Serial Started");
 
-    uint8_t voc_test = 0;
-    bool found_voc = false;
-    // setup the VOC sensor
-    while(voc_test<5){
-      if (! sgp.begin(&Wire, true)){
-        Serial.println("Sensor not found :(");
-      }else{
-        found_voc=true;
-        Serial.println("Sensor found :)");
-        break;
-      }
-      voc_test++;
-      delay(5000);
-    }
+    setup_sgp30();
 
-    bool print_once=true;
-    while(!found_voc){
-      if(print_once){
-        Serial.println("No VOC sensor found");
-        Serial.println("Stopping system now");
-        print_once=false;
-      }
-    }
+    setup_sgp30_bme280();
+
+    Serial.print("BME280 address: ");Serial.println(bme.getAddress());
+    Serial.print("BME280 chip ID: ");Serial.println(bme.getChipId());
     
-    Serial.print("Found SGP30 serial #");
-    Serial.print(sgp.serialnumber[0], HEX);
-    Serial.print(sgp.serialnumber[1], HEX);
-    Serial.println(sgp.serialnumber[2], HEX);
-
     // start the update watchdog timer
     sensor_updater.start(update_time);
     Serial.println("Setup Complete.");
@@ -302,7 +384,10 @@ void loop() {
       }else{
         create_baseline();
       }
-      
+      // read temperature and humidity
+      read_bme280();
+      updated = true;
+      // reset the sensor countdown timer
       sensor_updater.repeat(); // repeat
     }
 
@@ -315,11 +400,23 @@ void loop() {
       tft.drawString(pm25, 220, 200, 2);
       tft.drawString(pm10, 220, 220, 2);
 
+      if(TVOC>=300 && TVOC<=500){
+        tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_DARKGREEN);
+      }else if(TVOC>=500 && TVOC<=1000){
+        tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_BROWN);
+      }else if(TVOC>=1000 && TVOC<=3000){
+        tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_YELLOW);
+      }else if(TVOC>=3000){
+        tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_RED);
+      }else{
+        tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_GREEN);
+      }
+
       updated = false;
     }
 
     //while(1);
-    delay(1000);
+    delay(100);
 }
 
 
