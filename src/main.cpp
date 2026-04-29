@@ -45,8 +45,10 @@ TFT_eSPI tft = TFT_eSPI();
 
 String output;
 
-unsigned long update_time = 3000;
+unsigned long update_time = 5000;
+unsigned long update_time2 = 10000;
 millisDelay sensor_updater; // the delay object
+millisDelay sensor_updater2; // the delay object
 
 bool buttonA = false, 
      buttonB = false, 
@@ -58,25 +60,27 @@ char keyB_location = 80;
 char keyC_location = 160;
 
 // Pin Mappings for relays
-char relay_fan = BCM17;
-char relay_heater = BCM22;
-char relay_light = BCM27;
+char relay_fan = BCM13;
+char relay_light = BCM19;
+char relay_heater = BCM26;
 
+bool fan_override = false;
 bool updated = false;
 String temperature="00.00";
 float temperature_float=0.00;
 String humidity="00.00";
 float humidity_float=0.00;
 
+char led_counter = 0;
 
 char pm1[3],pm25[3],pm10[3];
 
 // VOC base estimation
-String voc="00.00";
+char voc[5];
 uint16_t TVOC=0;
 uint16_t TVOC_base=0, eCO2_base=0;
 uint8_t baseline_counter=0;
-uint8_t baseline_set = 12;
+uint8_t baseline_set = 2;
 
 uint32_t getAbsoluteHumidity(float temperature, float humidity) {
   /* return absolute humidity [mg/m^3] with approximation formula
@@ -100,10 +104,12 @@ void buttonC_handler() {
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyA_location, upper_button_row, filter_on_bits, filter_on_width, filter_on_height, TFT_GREEN);
     digitalWrite(relay_fan, LOW);
+    fan_override = true;
   }else{
     //tft.fillRect(0, 0, 48, 48, TFT_BLACK);
     tft.drawXBitmap(keyA_location, upper_button_row, filter_on_bits, filter_on_width, filter_on_height, TFT_WHITE);
     digitalWrite(relay_fan, HIGH);
+    fan_override = false;
   }
 }
 
@@ -170,8 +176,7 @@ void read_voc(){
   Serial.print("eCO2 "); Serial.print(sgp.eCO2); Serial.println(" ppm");
 
   TVOC = sgp.TVOC;
-
-  voc = String(TVOC);
+  snprintf(voc , sizeof(voc), "%04d", TVOC);
 
   if (!sgp.IAQmeasureRaw()) {
     Serial.println("Raw Measurement failed");
@@ -344,14 +349,21 @@ void setup(void) {
     snprintf(pm1 , sizeof(pm1), "%02d", 0);
     snprintf(pm25 , sizeof(pm25), "%02d", 0);
     snprintf(pm10 , sizeof(pm10), "%02d", 0);
+    snprintf(voc , sizeof(voc), "%04d", 0);
 
     // fill in the initial values for the sensor readings, these will be updated in the loop
     tft.drawString(temperature.c_str(), 60, 110, 4);
     tft.drawString(humidity.c_str(), 220, 110, 4);
-    tft.drawString(voc.c_str(), 60, 190, 4);
+    tft.drawString(voc, 60, 190, 4);
     tft.drawString(pm1, 220, 180, 2);
     tft.drawString(pm25, 220, 200, 2);
     tft.drawString(pm10, 220, 220, 2);
+
+    Serial.println("Setting up PWM pins");
+    // setup PWM for light control
+    pinMode(D0, OUTPUT);
+    pinMode(D2, OUTPUT);
+    pinMode(BCM11, OUTPUT);
 
     // start the communication with the BME280
     bme.begin(Bme280TwoWireAddress::Primary, &Wire1);
@@ -368,22 +380,15 @@ void setup(void) {
     Serial.print("BME280 address: ");Serial.println(bme.getAddress());
     Serial.print("BME280 chip ID: ");Serial.println(bme.getChipId());
     
-    // start the update watchdog timer
+    // start the update watchdog timers
     sensor_updater.start(update_time);
+    sensor_updater2.start(update_time2);
     Serial.println("Setup Complete.");
 }
 
 void loop() {
 
     if (sensor_updater.justFinished()) {
-      // read the particulare matter sensor and update the screen
-      read_pms();
-      // read the voc sensor and update the screen
-      if(baseline_counter >= baseline_set){
-        read_voc();
-      }else{
-        create_baseline();
-      }
       // read temperature and humidity
       read_bme280();
       updated = true;
@@ -391,25 +396,51 @@ void loop() {
       sensor_updater.repeat(); // repeat
     }
 
+    if (sensor_updater2.justFinished()) {
+      // read the particulare matter sensor and update the screen
+      read_pms();
+
+      // read the voc sensor and update the screen
+      if(baseline_counter >= baseline_set){
+        read_voc();
+      }else{
+        create_baseline();
+      }
+      updated = true;
+      // reset the sensor countdown timer
+      sensor_updater2.repeat(); // repeat
+    }
+
     if(updated){
+
+      tft.drawString("     ", 60, 110, 4);
+      tft.drawString("     ", 220, 110, 4);
+      tft.drawString("     ", 60, 190, 4);
 
       tft.drawString(temperature.c_str(), 60, 110, 4);
       tft.drawString(humidity.c_str(), 220, 110, 4);
-      tft.drawString(voc.c_str(), 60, 190, 4);
+      tft.drawString(voc, 60, 190, 4);
       tft.drawString(pm1, 220, 180, 2);
       tft.drawString(pm25, 220, 200, 2);
       tft.drawString(pm10, 220, 220, 2);
 
       if(TVOC>=300 && TVOC<=500){
         tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_DARKGREEN);
+        digitalWrite(relay_fan, LOW);
       }else if(TVOC>=500 && TVOC<=1000){
         tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_BROWN);
+        digitalWrite(relay_fan, LOW);
       }else if(TVOC>=1000 && TVOC<=3000){
         tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_YELLOW);
+        digitalWrite(relay_fan, LOW);
       }else if(TVOC>=3000){
         tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_RED);
+        digitalWrite(relay_fan, LOW);
       }else{
         tft.drawXBitmap(0, 180, nontoxic_icon_bits, nontoxic_icon_width, nontoxic_icon_height, TFT_GREEN);
+        if(!fan_override){
+          digitalWrite(relay_fan, HIGH);
+        }
       }
 
       updated = false;
